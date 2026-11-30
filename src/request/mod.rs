@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::BufRead;
 use std::str::{FromStr, from_utf8};
 
 use crate::response::http_status_code::HttpStatusCode;
@@ -39,15 +39,6 @@ const _: () = assert!(MAX_BODY_SIZE < usize::MAX as u64);
 
 #[allow(unused)]
 impl Request {
-    /*
-       from_stream is the public constructor; it takes a TcpStream
-       and calls consume() which reads bytes off the stream and
-       parses them into headers, method and body
-    */
-    pub fn from_stream<T: Read>(stream: &mut T) -> Result<Self, RequestError> {
-        Request::consume(stream)
-    }
-
     pub fn request_target(&self) -> &str {
         &self.request_target
     }
@@ -64,11 +55,7 @@ impl Request {
         &self.body
     }
 
-    /*
-       new() is a private constructor that reads the full HTTP headers
-       into a buffer, as well as any residual bytes that belong to the body.
-    */
-    fn new<T: Read>(stream: &mut T) -> Result<Request, RequestError> {
+    fn new(stream: &mut dyn BufRead) -> Result<Request, RequestError> {
         // Stores all bytes that belong to the header
         let mut headers_buffer: Vec<u8> = vec![];
 
@@ -238,6 +225,14 @@ impl Request {
                 }
             };
 
+        if let Ok(Some(content_length)) = content_length {
+            if content_length > MAX_BODY_SIZE {
+                return Err(RequestError {
+                    status_code: HttpStatusCode::ContentTooLarge,
+                });
+            }
+        }
+
         let headers = Headers {
             authorization: headers.remove("authorization"),
             content_length: content_length?,
@@ -255,16 +250,12 @@ impl Request {
         })
     }
 
-    fn consume<T: Read>(stream: &mut T) -> Result<Self, RequestError> {
+    pub fn consume(stream: &mut dyn BufRead) -> Result<Self, RequestError> {
         match Request::new(stream) {
             Err(e) => Err(e),
             Ok(mut request) => {
                 let declared_total_bytes: usize;
                 if let Some(content_length) = request.headers.content_length {
-                    if content_length > MAX_BODY_SIZE {
-                        let status_code = HttpStatusCode::ContentTooLarge;
-                        return Err(RequestError { status_code });
-                    }
                     declared_total_bytes =
                         usize::try_from(content_length).map_err(|_| RequestError {
                             status_code: HttpStatusCode::BadRequest,
@@ -273,8 +264,6 @@ impl Request {
                     return Ok(request);
                 };
 
-                // read() doesn't return until an EOF signal is read; HTTP requests don't send EOF
-                // terminators, so in order to read the body, we need to know the Content-Length
                 let mut total_bytes_read: usize = request.body.len();
                 while total_bytes_read < declared_total_bytes {
                     let mut buf: [u8; 512] = [0; 512];
@@ -372,36 +361,11 @@ mod tests {
         }
     }
 
-    /**
-     * Tests a scenario when the HTTP_HEADER_TERMINATOR arrives in sequential reads;
-     * creates a stream with a header that is 510 bytes in size which results in
-     * the terminator sequence \r\n\r\n being split across two reads
-     */
-    #[test]
-    fn it_handles_header_terminator_across_sequential_reads() {
-        let headers = fixtures::create_headers(HttpMethod::Get, None, Some(510), false);
-        let stream = fixtures::create_stream(&headers, None);
-
-        let request = Request::from_stream(&mut stream.as_bytes()).unwrap();
-        let headers = request.headers;
-
-        assert_eq!(request.method, HttpMethod::Get);
-        assert_eq!(request.request_target, "/path?foo=bar");
-        assert_eq!(headers.host.unwrap(), "example.com");
-        assert_eq!(
-            headers.accept.unwrap(),
-            "text/html,application/xhtml+xml,application/xml;q=0.9,/;q=0.8"
-        );
-        assert_eq!(headers.user_agent.unwrap(), "ExampleBrowser/1.0");
-        assert_eq!(headers.authorization.unwrap(), "Basic dXNlcjpwYXNz");
-        assert_eq!(request.body, b"BODY_FIXTURE");
-    }
-
     #[test]
     fn it_parses_request_line() {
         let headers = fixtures::create_headers(HttpMethod::Get, None, None, false);
         let stream = fixtures::create_stream(&headers, None);
-        let request = Request::from_stream(&mut stream.as_bytes()).unwrap();
+        let request = Request::consume(&mut stream.as_bytes()).unwrap();
         assert_eq!(request.method, HttpMethod::Get);
         assert_eq!(request.request_target, "/path?foo=bar");
     }
@@ -412,9 +376,18 @@ mod tests {
         let headers: String = String::from("POST   /path?foo=bar HTTP/1.1\r\n\r\n");
         let stream = fixtures::create_stream(&headers, Some(body.clone()));
         assert_eq!(
-            Request::from_stream(&mut stream.as_bytes()),
+            Request::consume(&mut stream.as_bytes()),
             Err(BAD_REQUEST_ERROR)
         )
+    }
+
+    #[test]
+    fn it_handles_invalid_byte_in_request_line() {
+        let mut headers: &[u8] = b"GET/\xE3 /path?foo=bar HTTP/1.1\r\n\
+                host: example.com\r\n\
+                content-length: 0\r\n\
+                user-agent: ExampleBrowser/1.0\r\n\r\n";
+        assert_eq!(Request::consume(&mut headers), Err(BAD_REQUEST_ERROR));
     }
 
     #[test]
@@ -424,7 +397,7 @@ mod tests {
         let error = RequestError {
             status_code: HttpStatusCode::NotImplemented,
         };
-        assert_eq!(Request::from_stream(&mut stream.as_bytes()), Err(error))
+        assert_eq!(Request::consume(&mut stream.as_bytes()), Err(error))
     }
 
     #[test]
@@ -432,7 +405,7 @@ mod tests {
         let headers = fixtures::create_headers(HttpMethod::Get, None, None, false);
         let stream = fixtures::create_stream(&headers, None);
 
-        let request = Request::from_stream(&mut stream.as_bytes()).unwrap();
+        let request = Request::consume(&mut stream.as_bytes()).unwrap();
         let headers = request.headers;
 
         assert_eq!(headers.host.unwrap(), "example.com");
@@ -442,7 +415,6 @@ mod tests {
         );
         assert_eq!(headers.user_agent.unwrap(), "ExampleBrowser/1.0");
         assert_eq!(headers.authorization.unwrap(), "Basic dXNlcjpwYXNz");
-        assert_eq!(request.body, b"BODY_FIXTURE");
     }
 
     #[test]
@@ -453,7 +425,7 @@ mod tests {
                 user-agent: ExampleBrowser/1.0\r\n\r\n";
 
         let stream = fixtures::create_stream(&headers.to_string(), None);
-        let request = Request::from_stream(&mut stream.as_bytes()).unwrap();
+        let request = Request::consume(&mut stream.as_bytes()).unwrap();
         let headers = request.headers;
 
         assert_eq!(headers.host.unwrap(), "example.com");
@@ -467,16 +439,7 @@ mod tests {
                 host: /\xE3ample.com\r\n\
                 content-length: 0\r\n\
                 user-agent: ExampleBrowser/1.0\r\n\r\n";
-        assert_eq!(Request::from_stream(&mut headers), Err(BAD_REQUEST_ERROR));
-    }
-
-    #[test]
-    fn it_handles_invalid_byte_in_request_line() {
-        let mut headers: &[u8] = b"GET/\xE3 /path?foo=bar HTTP/1.1\r\n\
-                host: example.com\r\n\
-                content-length: 0\r\n\
-                user-agent: ExampleBrowser/1.0\r\n\r\n";
-        assert_eq!(Request::from_stream(&mut headers), Err(BAD_REQUEST_ERROR));
+        assert_eq!(Request::consume(&mut headers), Err(BAD_REQUEST_ERROR));
     }
 
     #[test]
@@ -484,9 +447,34 @@ mod tests {
         let headers = fixtures::create_headers(HttpMethod::Get, None, None, true);
         let stream = fixtures::create_stream(&headers, None);
         assert_eq!(
-            Request::from_stream(&mut stream.as_bytes()),
+            Request::consume(&mut stream.as_bytes()),
             Err(BAD_REQUEST_ERROR)
         )
+    }
+
+    #[test]
+    fn it_handles_header_terminator_across_sequential_reads() {
+        /*
+         * Tests a scenario when the HTTP_HEADER_TERMINATOR arrives in sequential reads;
+         * creates a stream with a header that is 510 bytes in size which results in
+         * the terminator sequence \r\n\r\n being split across two reads
+         */
+        let headers = fixtures::create_headers(HttpMethod::Get, None, Some(510), false);
+        let stream = fixtures::create_stream(&headers, None);
+
+        let request = Request::consume(&mut stream.as_bytes()).unwrap();
+        let headers = request.headers;
+
+        assert_eq!(request.method, HttpMethod::Get);
+        assert_eq!(request.request_target, "/path?foo=bar");
+        assert_eq!(headers.host.unwrap(), "example.com");
+        assert_eq!(
+            headers.accept.unwrap(),
+            "text/html,application/xhtml+xml,application/xml;q=0.9,/;q=0.8"
+        );
+        assert_eq!(headers.user_agent.unwrap(), "ExampleBrowser/1.0");
+        assert_eq!(headers.authorization.unwrap(), "Basic dXNlcjpwYXNz");
+        assert_eq!(request.body, b"BODY_FIXTURE");
     }
 
     #[test]
@@ -495,7 +483,7 @@ mod tests {
         let headers = fixtures::create_headers(HttpMethod::Post, Some(512u64), None, false);
         let stream = fixtures::create_stream(&headers, Some(body.clone()));
         assert_eq!(
-            Request::from_stream(&mut stream.as_bytes()),
+            Request::consume(&mut stream.as_bytes()),
             Err(BAD_REQUEST_ERROR)
         )
     }
@@ -507,7 +495,7 @@ mod tests {
             String::from("POST /path?foo=bar HTTP/1.1\r\nContent-Length: abc\r\n\r\n");
         let stream = fixtures::create_stream(&headers, Some(body.clone()));
         assert_eq!(
-            Request::from_stream(&mut stream.as_bytes()),
+            Request::consume(&mut stream.as_bytes()),
             Err(BAD_REQUEST_ERROR)
         )
     }
@@ -521,6 +509,16 @@ mod tests {
         let error = RequestError {
             status_code: HttpStatusCode::LengthRequired,
         };
-        assert_eq!(Request::from_stream(&mut stream.as_bytes()), Err(error))
+        assert_eq!(Request::consume(&mut stream.as_bytes()), Err(error))
+    }
+
+    #[test]
+
+    fn it_respects_content_length() {
+        let body = String::from("NEXT_REQUEST");
+        let headers = fixtures::create_headers(HttpMethod::Post, None, None, false);
+        let stream = fixtures::create_stream(&headers, Some(body.clone()));
+        let request = Request::consume(&mut stream.as_bytes()).unwrap();
+        assert_eq!(request.body, vec![])
     }
 }

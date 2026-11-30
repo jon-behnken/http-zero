@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, mpsc::Sender};
 use std::thread;
@@ -70,7 +70,8 @@ impl Server {
 
     fn create_stream_handler(router: Router) -> StreamHandler {
         Arc::new(move |mut stream: TcpStream| {
-            let response: Response = match Request::from_stream(&mut stream) {
+            let mut reader = BufReader::new(&stream);
+            let response: Response = match Request::consume(&mut reader) {
                 Err(e) => Response::new(e.status_code, e.message().into()),
                 Ok(request) => {
                     println!(
