@@ -70,6 +70,7 @@ impl Server {
 
     fn create_stream_handler(router: Router) -> StreamHandler {
         Arc::new(move |mut stream: TcpStream| {
+            // Each thread gets a BufReader to handle reads between the Request and stream's fd.
             let mut reader = BufReader::new(&stream);
             let response: Response = match Request::consume(&mut reader) {
                 Err(e) => Response::new(e.status_code, e.message().into()),
