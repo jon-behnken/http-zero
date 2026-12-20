@@ -25,7 +25,7 @@ pub struct Request {
     request_target: String,
     headers: Headers,
     method: HttpMethod,
-    body: Vec<u8>,
+    body: Option<Vec<u8>>,
 }
 
 const MAX_BODY_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
@@ -50,17 +50,13 @@ impl Request {
         &self.method
     }
 
-    pub fn body(&self) -> &Vec<u8> {
+    pub fn body(&self) -> &Option<Vec<u8>> {
         &self.body
     }
 
     fn new(buffered_reader: &mut dyn BufRead) -> Result<Request, RequestError> {
         // Stores all bytes that belong to the header
         let mut headers_buffer: Vec<u8> = vec![];
-
-        // Stores any bytes that are read beyond the HTTP_HEADER_TERMINATOR
-        let mut body_buffer: Vec<u8> = vec![];
-
         let mut headers_read = false;
 
         while !headers_read {
@@ -223,7 +219,7 @@ impl Request {
             request_target: String::from_utf8(request_target)?,
             headers,
             method,
-            body: body_buffer,
+            body: None,
         })
     }
 
@@ -241,9 +237,11 @@ impl Request {
                     return Ok(request);
                 };
 
-                let mut total_bytes_read: usize = request.body.len();
+                let mut body: Vec<u8> = vec![];
+                let mut total_bytes_read: usize = 0;
                 while total_bytes_read < declared_total_bytes {
-                    let mut buf: [u8; 512] = [0; 512];
+                    let buf_size = declared_total_bytes - total_bytes_read;
+                    let mut buf = vec![0u8; buf_size];
                     match buffered_reader.read(&mut buf) {
                         Err(e) => {
                             return Err(RequestError {
@@ -257,12 +255,12 @@ impl Request {
                                 });
                             }
                             let bytes = &buf[0..bytes_read];
-                            println!("{:#?}", bytes);
-                            request.body.extend(bytes);
+                            body.extend(bytes);
                             total_bytes_read += bytes_read;
                         }
                     }
                 }
+                request.body = Some(body);
                 Ok(request)
             }
         }
@@ -293,13 +291,6 @@ mod tests {
         ) -> String {
             let accept = "text/html,application/xhtml+xml,application/xml;q=0.9,/;q=0.8";
             let authorization = "Basic dXNlcjpwYXNz";
-
-            let mut content_length = 0u64;
-
-            if let Some(content_length_override) = content_length_override {
-                content_length = content_length_override;
-            };
-
             let content_type = "text/html";
             let host = "example.com";
             let user_agent = "ExampleBrowser/1.0";
@@ -309,13 +300,16 @@ mod tests {
                 Host: {}\r\n\
                 Accept: {}\r\n\
                 Authorization: {}\r\n\
-                Content-Length: {}\r\n\
                 Content-Type: {}\r\n\
-                User-Agent: {}",
-                http_method, host, accept, authorization, content_length, content_type, user_agent,
+                User-Agent: {}\r\n",
+                http_method, host, accept, authorization, content_type, user_agent,
             );
 
-            headers.push_str("\r\n\r\n");
+            if let Some(content_length_override) = content_length_override {
+                headers += &format!("Content-Length: {}\r\n", content_length_override);
+            };
+
+            headers.push_str("\r\n");
             headers
         }
 
@@ -440,8 +434,8 @@ mod tests {
         assert_eq!(headers.user_agent.unwrap(), "ExampleBrowser/1.0");
         assert_eq!(headers.authorization.unwrap(), "Basic dXNlcjpwYXNz");
 
-        assert_eq!(headers.content_length.unwrap(), 0);
-        assert_eq!(body.len(), 0);
+        assert_eq!(headers.content_length.is_none(), true);
+        assert_eq!(body.is_none(), true);
 
         let mut leftover = String::new();
         buffered_reader.read_to_string(&mut leftover).unwrap();
@@ -486,10 +480,11 @@ mod tests {
     #[test]
 
     fn it_respects_content_length() {
-        let body = String::from("NEXT_REQUEST");
-        let headers = fixtures::create_headers(HttpMethod::Post, None);
+        let body = String::from("FIRST_REQUESTNEXT_REQUEST");
+        let headers =
+            fixtures::create_headers(HttpMethod::Post, Some("FIRST_REQUEST".len() as u64));
         let stream = fixtures::create_stream(&headers, Some(body.clone()));
         let request = Request::consume(&mut stream.as_bytes()).unwrap();
-        assert_eq!(request.body, vec![])
+        assert_eq!(request.body.unwrap(), b"FIRST_REQUEST")
     }
 }
