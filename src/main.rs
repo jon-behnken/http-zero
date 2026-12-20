@@ -17,7 +17,7 @@ fn main() {
         "/foo".to_string(),
         Box::new(|request| {
             let body = request.body();
-            Response::new(HttpStatusCode::Created, body.clone())
+            Response::new(HttpStatusCode::Created, body.as_ref().unwrap().clone())
         }),
     );
 
